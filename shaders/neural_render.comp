@@ -1,0 +1,205 @@
+#version 450
+
+layout(local_size_x = 16, local_size_y = 16) in;
+
+layout(set = 0, binding = 0, rgba8) uniform writeonly image2D outputImage;
+
+layout(push_constant) uniform PushConstants {
+    float time;
+    float aspectRatio;
+    uint width;
+    uint height;
+};
+
+// ============================================================
+// Tiny MLP: Neural Signed Distance Function
+// Architecture: 3 -> 32 -> 32 -> 1  (pos -> distance)
+// Weights are hardcoded to represent an interesting 3D shape
+// ============================================================
+
+// Activation function
+float relu(float x) { return max(x, 0.0); }
+
+// Layer 1: 3 -> 32
+// We use procedurally generated weights based on hash functions
+// to create an interesting implicit surface
+float hash(float n) { return fract(sin(n) * 43758.5453123); }
+
+vec3 hashVec3(float n) {
+    return vec3(hash(n), hash(n + 1.0), hash(n + 2.0)) * 2.0 - 1.0;
+}
+
+// Neural SDF: evaluate a small MLP at position p
+float neuralSDF(vec3 p, float t) {
+    // Positional encoding (frequency features)
+    float features[12];
+    features[0]  = sin(p.x * 1.0);
+    features[1]  = cos(p.x * 1.0);
+    features[2]  = sin(p.y * 1.0);
+    features[3]  = cos(p.y * 1.0);
+    features[4]  = sin(p.z * 1.0);
+    features[5]  = cos(p.z * 1.0);
+    features[6]  = sin(p.x * 4.0);
+    features[7]  = cos(p.x * 4.0);
+    features[8]  = sin(p.y * 4.0);
+    features[9]  = cos(p.y * 4.0);
+    features[10] = sin(p.z * 4.0);
+    features[11] = cos(p.z * 4.0);
+
+    // Layer 1: 12 -> 16 (procedural weights)
+    float h1[16];
+    for (int i = 0; i < 16; i++) {
+        float sum = 0.0;
+        for (int j = 0; j < 12; j++) {
+            float w = hash(float(i * 12 + j) + t * 0.01) * 2.0 - 1.0;
+            sum += features[j] * w * 0.5;
+        }
+        float bias = hash(float(i + 200)) * 0.5 - 0.25;
+        h1[i] = relu(sum + bias);
+    }
+
+    // Layer 2: 16 -> 8
+    float h2[8];
+    for (int i = 0; i < 8; i++) {
+        float sum = 0.0;
+        for (int j = 0; j < 16; j++) {
+            float w = hash(float(i * 16 + j + 300)) * 2.0 - 1.0;
+            sum += h1[j] * w * 0.4;
+        }
+        float bias = hash(float(i + 500)) * 0.3 - 0.15;
+        h2[i] = relu(sum + bias);
+    }
+
+    // Output layer: 8 -> 1
+    float dist = 0.0;
+    for (int i = 0; i < 8; i++) {
+        float w = hash(float(i + 600)) * 2.0 - 1.0;
+        dist += h2[i] * w * 0.3;
+    }
+
+    return dist;
+}
+
+// Combine neural SDF with analytic primitives for a richer scene
+float sceneSDF(vec3 p, float t) {
+    // Rotate the scene
+    float c = cos(t * 0.3);
+    float s = sin(t * 0.3);
+    vec3 rp = vec3(p.x * c - p.z * s, p.y, p.x * s + p.z * c);
+
+    // Neural implicit surface
+    float neural = neuralSDF(rp * 0.8, t) * 0.5;
+
+    // Blend with a sphere for stability
+    float sphere = length(rp) - 1.2;
+
+    // Smooth union
+    float k = 0.5;
+    float h = clamp(0.5 + 0.5 * (neural - sphere) / k, 0.0, 1.0);
+    float d = mix(neural, sphere, h) - k * h * (1.0 - h);
+
+    // Floor plane
+    float floor = rp.y + 1.5;
+
+    return min(d, floor);
+}
+
+// Compute normal via finite differences
+vec3 calcNormal(vec3 p, float t) {
+    const float eps = 0.001;
+    return normalize(vec3(
+        sceneSDF(p + vec3(eps, 0, 0), t) - sceneSDF(p - vec3(eps, 0, 0), t),
+        sceneSDF(p + vec3(0, eps, 0), t) - sceneSDF(p - vec3(0, eps, 0), t),
+        sceneSDF(p + vec3(0, 0, eps), t) - sceneSDF(p - vec3(0, 0, eps), t)
+    ));
+}
+
+// Neural color prediction: position -> RGB
+vec3 neuralColor(vec3 p, vec3 n, float t) {
+    // Simple procedural "neural" coloring
+    float r = 0.5 + 0.5 * sin(p.x * 3.0 + t);
+    float g = 0.5 + 0.5 * sin(p.y * 3.0 + t * 1.3 + 2.0);
+    float b = 0.5 + 0.5 * sin(p.z * 3.0 + t * 0.7 + 4.0);
+
+    // Mix with normal-based coloring
+    vec3 baseColor = vec3(r, g, b) * 0.5 + (n * 0.5 + 0.5) * 0.5;
+    return baseColor;
+}
+
+void main() {
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy);
+    if (pixel.x >= int(width) || pixel.y >= int(height)) return;
+
+    // Normalized coordinates [-1, 1]
+    vec2 uv = (vec2(pixel) / vec2(width, height)) * 2.0 - 1.0;
+    uv.x *= aspectRatio;
+
+    // Camera setup
+    vec3 ro = vec3(0.0, 0.5, 3.5); // ray origin
+    vec3 rd = normalize(vec3(uv, -1.5)); // ray direction
+
+    // Sky gradient
+    vec3 skyColor = mix(vec3(0.1, 0.1, 0.2), vec3(0.4, 0.5, 0.8), uv.y * 0.5 + 0.5);
+
+    // Ray marching
+    float totalDist = 0.0;
+    vec3 color = skyColor;
+    const int MAX_STEPS = 80;
+    const float MAX_DIST = 20.0;
+    const float SURF_DIST = 0.005;
+
+    for (int i = 0; i < MAX_STEPS; i++) {
+        vec3 p = ro + rd * totalDist;
+        float d = sceneSDF(p, time);
+
+        if (d < SURF_DIST) {
+            // Hit surface - compute shading
+            vec3 n = calcNormal(p, time);
+
+            // Lighting
+            vec3 lightDir = normalize(vec3(1.0, 2.0, 1.5));
+            float diff = max(dot(n, lightDir), 0.0);
+            float ambient = 0.15;
+
+            // Shadow ray
+            float shadow = 1.0;
+            float shadowDist = 0.02;
+            for (int s = 0; s < 30; s++) {
+                float sd = sceneSDF(p + lightDir * shadowDist, time);
+                if (sd < 0.001) { shadow = 0.3; break; }
+                shadowDist += sd;
+                if (shadowDist > 10.0) break;
+            }
+
+            // Specular
+            vec3 refl = reflect(-lightDir, n);
+            float spec = pow(max(dot(refl, -rd), 0.0), 32.0);
+
+            // Neural color
+            vec3 surfColor = neuralColor(p, n, time);
+
+            // Floor checkerboard
+            if (p.y < -1.49) {
+                float checker = mod(floor(p.x) + floor(p.z), 2.0);
+                surfColor = mix(vec3(0.3), vec3(0.7), checker);
+            }
+
+            color = surfColor * (ambient + diff * shadow) + vec3(1.0) * spec * shadow * 0.5;
+
+            // Fog
+            float fog = exp(-totalDist * 0.1);
+            color = mix(skyColor, color, fog);
+            break;
+        }
+
+        totalDist += d;
+        if (totalDist > MAX_DIST) break;
+    }
+
+    // Tone mapping (simple Reinhard)
+    color = color / (color + 1.0);
+    // Gamma correction
+    color = pow(color, vec3(1.0 / 2.2));
+
+    imageStore(outputImage, pixel, vec4(color, 1.0));
+}
